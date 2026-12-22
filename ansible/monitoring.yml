@@ -1,0 +1,132 @@
+---
+- name: Setup Prometheus and node_exporter monitoring
+  hosts: local
+  become: true
+  vars:
+    scrape_interval: "20s"
+    app_port: 8140
+    prom_version: "2.53.3"
+    node_exp_version: "1.8.2"
+
+  handlers:
+    - name: Restart prometheus
+      ansible.builtin.systemd:
+        name: prometheus
+        state: restarted
+        daemon_reload: true
+
+  tasks:
+    - name: Ensure prometheus user exists
+      ansible.builtin.user:
+        name: prometheus
+        shell: /sbin/nologin
+        system: true
+
+    - name: Ensure prometheus directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: "0755"
+      loop:
+        - /etc/prometheus
+        - /var/lib/prometheus
+
+    - name: Download and install node_exporter
+      ansible.builtin.unarchive:
+        src: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exp_version }}/node_exporter-{{ node_exp_version }}.linux-amd64.tar.gz"
+        dest: /tmp
+        remote_src: true
+        creates: /usr/local/bin/node_exporter
+
+    - name: Copy node_exporter binary
+      ansible.builtin.copy:
+        src: "/tmp/node_exporter-{{ node_exp_version }}.linux-amd64/node_exporter"
+        dest: /usr/local/bin/node_exporter
+        mode: "0755"
+        remote_src: true
+
+    - name: Create node_exporter systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/node_exporter.service
+        content: |
+          [Unit]
+          Description=Node Exporter
+          After=network.target
+
+          [Service]
+          User=prometheus
+          ExecStart=/usr/local/bin/node_exporter
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Ensure node_exporter is started and enabled
+      ansible.builtin.systemd:
+        name: node_exporter
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    - name: Download and install Prometheus
+      ansible.builtin.unarchive:
+        src: "https://github.com/prometheus/prometheus/releases/download/v{{ prom_version }}/prometheus-{{ prom_version }}.linux-amd64.tar.gz"
+        dest: /tmp
+        remote_src: true
+        creates: /usr/local/bin/prometheus
+
+    - name: Copy Prometheus binaries
+      ansible.builtin.copy:
+        src: "/tmp/prometheus-{{ prom_version }}.linux-amd64/{{ item }}"
+        dest: "/usr/local/bin/{{ item }}"
+        mode: "0755"
+        remote_src: true
+      loop:
+        - prometheus
+        - promtool
+
+    - name: Deploy alert rules with promtool validation
+      ansible.builtin.copy:
+        src: files/alerts.yml
+        dest: /etc/prometheus/alerts.yml
+        owner: prometheus
+        group: prometheus
+        mode: "0644"
+        validate: "/usr/local/bin/promtool check rules %s"
+      notify: Restart prometheus
+
+    - name: Deploy prometheus.yml from Jinja2 template with validation
+      ansible.builtin.template:
+        src: templates/prometheus.yml.j2
+        dest: /etc/prometheus/prometheus.yml
+        owner: prometheus
+        group: prometheus
+        mode: "0644"
+        validate: "/usr/local/bin/promtool check config %s"
+      notify: Restart prometheus
+
+    - name: Create Prometheus systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/prometheus.service
+        content: |
+          [Unit]
+          Description=Prometheus
+          After=network.target
+
+          [Service]
+          User=prometheus
+          ExecStart=/usr/local/bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/var/lib/prometheus/
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart prometheus
+
+    - name: Ensure prometheus is started and enabled
+      ansible.builtin.systemd:
+        name: prometheus
+        state: started
+        enabled: true
+        daemon_reload: true
